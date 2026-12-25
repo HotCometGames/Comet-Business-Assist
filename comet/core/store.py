@@ -37,6 +37,10 @@ class Store:
                 created REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS job_status ON jobs(status, created);
+            CREATE TABLE IF NOT EXISTS model_usage (
+                day TEXT NOT NULL, provider TEXT NOT NULL, calls INTEGER NOT NULL,
+                PRIMARY KEY(day,provider)
+            );
             """)
     @contextmanager
     def tx(self):
@@ -163,3 +167,19 @@ class Store:
     def finish_email(self, email_id, status, error=None):
         with self.tx() as db:
             db.execute("UPDATE outbox SET status=?,error=? WHERE id=?",(status,error,email_id))
+
+    def reserve_model_call(self, provider, limit):
+        # Charge attempts (including failures) before making any outbound request.
+        day=time.strftime("%Y-%m-%d",time.gmtime())
+        with self.tx() as db:
+            db.execute("BEGIN IMMEDIATE")
+            r=db.execute("SELECT calls FROM model_usage WHERE day=? AND provider=?",(day,provider)).fetchone()
+            if r and r["calls"]>=limit:
+                return False
+            db.execute("INSERT INTO model_usage VALUES(?,?,1) ON CONFLICT(day,provider) DO UPDATE SET calls=calls+1",(day,provider))
+            return True
+    def model_calls_today(self, provider):
+        day=time.strftime("%Y-%m-%d",time.gmtime())
+        with self.tx() as db:
+            r=db.execute("SELECT calls FROM model_usage WHERE day=? AND provider=?",(day,provider)).fetchone()
+            return r["calls"] if r else 0

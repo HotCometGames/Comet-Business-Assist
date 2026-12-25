@@ -13,5 +13,7 @@ def main():
             if key.startswith("COMET_"):
                 os.environ.setdefault(key.strip(),val.strip().strip('"').strip("'"))
     from comet.app import create_app
-    uvicorn.run(create_app(), host="127.0.0.1",port=8000)
+    from comet.core.deployment import Deployment
+    config=Deployment.from_env()
+    uvicorn.run(create_app(deployment=config), host="0.0.0.0" if config.cloud else "127.0.0.1",port=int(os.getenv("PORT","8000")) if config.cloud else 8000, workers=1, proxy_headers=False)
 if __name__=="__main__": main()

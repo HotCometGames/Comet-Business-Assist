@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+.venv
+data
+**/__pycache__
+*.db
+*.db-wal
+*.db-shm
+tests
+docs

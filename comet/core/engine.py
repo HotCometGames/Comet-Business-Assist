@@ -1,7 +1,7 @@
 """Registry and local polling scheduler; production workers can implement the same interface."""
 import threading
 import logging
-from comet.core.models import provider
+from comet.core.models import provider, ProviderError
 from comet.core.notify import flush_one
 from comet.managers.social_media.manager import SocialMediaManager
 
@@ -16,7 +16,8 @@ class Engine:
         self.store.schedule_due()
         job=self.store.claim()
         if job:
-            try: REGISTRY[job["manager"]].run(self.store,job,provider())
+            try: REGISTRY[job["manager"]].run(self.store,job,provider(self.store))
+            except ProviderError as exc: self.store.fail(job["id"],str(exc))
             except Exception as exc: self.store.fail(job["id"],type(exc).__name__+"; see local logs")
             # No raw model responses/secrets in logs.
         flush_one(self.store)

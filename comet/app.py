@@ -1,15 +1,19 @@
-"""Local-only API and dashboard."""
+"""Local dashboard and authenticated Railway cloud API."""
 import os
+import hmac
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from comet.core.store import Store
 from comet.core.engine import Engine, REGISTRY
+from comet.core.deployment import Deployment
+from comet.core.auth import Auth, COOKIE, SESSION_AGE
+from comet.core.models import remote_cap, ProviderError
 
 class Analytic(BaseModel):
     title:str=Field(min_length=1,max_length=200)
@@ -40,34 +44,99 @@ class RunRequest(BaseModel):
 class Action(BaseModel):
     action:Literal["retry","recorded","dismiss"]
 
-def create_app(path=None, start_worker=True):
-    store=Store(path or os.getenv("COMET_DB","data/comet.db"))
+class LoginRequest(BaseModel):
+    access_key:str=Field(min_length=1,max_length=512)
+
+def create_app(path=None, start_worker=True, deployment=None):
+    config=deployment or Deployment.from_env()
+    store=Store(path or config.database)
+    auth=Auth(config.access_key) if config.cloud else None
     engine=Engine(store)
     @asynccontextmanager
     async def lifespan(app):
         if start_worker: engine.start()
         yield
         if start_worker: engine.stop()
-    app=FastAPI(title="Comet Business Assist",lifespan=lifespan)
+    app=FastAPI(title="Comet Business Assist",lifespan=lifespan,
+                docs_url=None if config.cloud else "/docs",
+                redoc_url=None if config.cloud else "/redoc",
+                openapi_url=None if config.cloud else "/openapi.json")
     app.state.store=store
     @app.middleware("http")
-    async def local_guard(request:Request,call_next):
-        if request.url.hostname not in ("localhost","127.0.0.1","::1","testserver"):
-            return JSONResponse({"detail":"Local access only"},403)
-        if request.method not in ("GET","HEAD","OPTIONS"):
+    async def access_guard(request:Request,call_next):
+        route=request.url.path
+        host=request.url.hostname
+        if config.cloud:
+            allowed=host==config.host or (route=="/health" and host=="healthcheck.railway.app")
+            origin=config.origin
+        else:
+            allowed=host in ("localhost","127.0.0.1","::1","testserver")
+            origin=str(request.base_url).rstrip("/")
+        if not allowed:
+            return JSONResponse({"detail":"Host not allowed"},403)
+        if route=="/api/login" and request.method=="POST":
+            # A bounded request body prevents obvious unauthenticated memory abuse.
+            length=request.headers.get("content-length","")
+            if not length.isdigit() or int(length)>4096:
+                return JSONResponse({"detail":"Invalid request size"},413)
+        if request.method not in ("GET","HEAD","OPTIONS") and route!="/api/scheduler/tick":
             if request.headers.get("x-comet-local")!="1":
-                return JSONResponse({"detail":"Missing local request header"},403)
-            origin=request.headers.get("origin")
-            if origin and origin!=str(request.base_url).rstrip("/"):
+                return JSONResponse({"detail":"Missing request header"},403)
+            supplied_origin=request.headers.get("origin")
+            if (config.cloud and supplied_origin!=origin) or (supplied_origin and supplied_origin!=origin):
                 return JSONResponse({"detail":"Cross-origin request blocked"},403)
+        if config.cloud:
+            public=route in {"/health","/login","/login.js","/style.css","/api/login","/api/scheduler/tick"}
+            if not public and not auth.verify(request.cookies.get(COOKIE)):
+                if route.startswith("/api/"):
+                    return JSONResponse({"detail":"Sign in required"},401)
+                return RedirectResponse("/login",status_code=303,headers={"Cache-Control":"no-store"})
         response=await call_next(request)
         response.headers["X-Content-Type-Options"]="nosniff"
         response.headers["X-Frame-Options"]="DENY"
-        response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        response.headers["Cache-Control"]="no-store"
+        response.headers["Referrer-Policy"]="no-referrer"
+        if config.cloud:
+            response.headers["Strict-Transport-Security"]="max-age=31536000"
         return response
+    @app.get("/health")
+    def health(): return {"status":"ok"}
+    @app.get("/login")
+    def login_page(request:Request):
+        if not config.cloud or auth.verify(request.cookies.get(COOKIE)):
+            return RedirectResponse("/",status_code=303)
+        return FileResponse(Path(__file__).parent/"static"/"login.html")
+    @app.post("/api/login")
+    def login(body:LoginRequest):
+        if not config.cloud: raise HTTPException(404,"Login unavailable in local mode")
+        ok,status=auth.login(body.access_key)
+        if not ok: raise HTTPException(status,"Too many attempts; wait a minute" if status==429 else "Invalid access key")
+        response=JSONResponse({"ok":True})
+        response.set_cookie(COOKIE,auth.issue(),max_age=SESSION_AGE,secure=True,httponly=True,samesite="strict",path="/")
+        return response
+    @app.post("/api/logout")
+    def logout():
+        response=JSONResponse({"ok":True})
+        response.delete_cookie(COOKIE,path="/",secure=True,httponly=True,samesite="strict")
+        return response
+    @app.post("/api/scheduler/tick",status_code=202)
+    def scheduler_tick(request:Request):
+        if not config.cloud or not config.scheduler_token: raise HTTPException(404,"External scheduling disabled")
+        supplied=request.headers.get("authorization","")
+        if not hmac.compare_digest(supplied.encode(),("Bearer "+config.scheduler_token).encode()):
+            raise HTTPException(401,"Unauthorized")
+        # Queue due jobs transactionally; the background worker resumes them asynchronously.
+        store.schedule_due()
+        return {"accepted":True}
     @app.get("/api/status")
     def status():
-        return {"model":os.getenv("COMET_MODEL","preview"),"live_research":os.getenv("COMET_ENABLE_RESEARCH","false").lower()=="true","email_enabled":os.getenv("COMET_EMAIL_ENABLED","false").lower()=="true","paid_api_enabled":False,"managers":list(REGISTRY)}
+        try: cap=remote_cap()
+        except ProviderError: cap=None
+        return {"free_ai_calls_today":store.model_calls_today("tryflama"),
+                "free_ai_daily_limit":cap,
+                "deployment":"railway" if config.cloud else "local","scheduler_enabled":bool(config.scheduler_token),
+                "model":os.getenv("COMET_MODEL","preview"),"live_research":os.getenv("COMET_ENABLE_RESEARCH","false").lower()=="true","email_enabled":os.getenv("COMET_EMAIL_ENABLED","false").lower()=="true","paid_api_enabled":False,"managers":list(REGISTRY)}
     @app.get("/api/profiles")
     def profiles(): return store.profiles()
     @app.post("/api/profiles")
